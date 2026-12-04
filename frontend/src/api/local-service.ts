@@ -1,10 +1,13 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import type { ActionResult, CustomActionContext, CustomActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { isNegativeAction, isPendingStatus } from '@/domain/action-utils'
 
-// 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
-const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+type DomainWithCustomAction = {
+  customAction?: (ctx: CustomActionContext) => CustomActionResult
+  actionTarget?: (action: string) => string | undefined
+}
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -50,28 +53,56 @@ export function createEntry(key: string, values: Record<string, string>): Action
 
 export function runAction(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
-  if (!target) {
-    return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
-  }
+  const domain = domainFor(key) as unknown as DomainWithCustomAction
   const rows = listRows(key)
   const index = rows.findIndex((row) => Number(row.id) === id)
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
+
+  // 关联挂起：动作命中挂起规则时，按来源模块的状态决定是否拦截。
   const hold = meta.hold
   if (hold && action === hold.action) {
     const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
+    const sourceRows = listRows(hold.source)
+    if (hold.block_statuses) {
+      // 反向挂起：来源模块里存在同键且处于拦截状态的记录时，本动作不允许执行。
+      const blocked =
+        !!link &&
+        sourceRows.some(
+          (row) => row[hold.match_field] === link && hold.block_statuses!.includes(String(row.status)),
+        )
+      if (blocked) {
+        return { ok: false, message: hold.message }
+      }
+    } else if (
+      !link ||
+      sourceRows.some((row) => row[hold.match_field] === link && row.status === hold.source_status)
+    ) {
       return { ok: false, message: hold.message }
     }
   }
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
+
+  // 领域自带动作规则的模块：跨模块判断与同步都在领域内完成。
+  if (typeof domain.customAction === 'function') {
+    return domain.customAction({
+      action,
+      row: rows[index],
+      rows,
+      listRows,
+      saveRows,
+    })
+  }
+
+  const target = domain.actionTarget?.(action)
+  if (!target) {
+    return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
+  }
   const updated: EntryRow = {
     ...rows[index],
     status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+    pending: isPendingStatus(target, meta.pendingStatuses),
+    abnormal: isNegativeAction(action),
   }
   const next = [...rows]
   next[index] = updated

@@ -92,6 +92,9 @@ desktop.ini
 *.pid
 *.seed
 
+# ===== 端到端核验的 esbuild 产物 =====
+verify/.build/
+
 # BEGIN LOCAL BUILD EXCLUSIONS
 **/.git/**
 **/.hg/**
